@@ -572,10 +572,19 @@ public sealed partial class MainWindow : Window
 
         GuardShellStep(nameof(OnAppWindowChanged), () =>
         {
-            // Caption button metrics change with DPI and window state, so both the reserved space and
-            // the responsive rail have to be recomputed rather than set once.
-            TitleBarInsetSpacer.Width = sender.TitleBar.RightInset;
+            // The rail is reconciled first: it is the part of this handler that carries state, and the
+            // title bar metric below is the one input that has been observed to be invalid.
             UpdateResponsiveSidebar(animate: false);
+
+            // Caption button metrics change with DPI and window state, so the reserved space has to be
+            // recomputed rather than set once. RightInset is briefly negative while a window restored from
+            // minimized settles, and assigning that to Width throws (the argument-range exception that
+            // used to abort this handler before the rail was reconciled); keep the last good value.
+            var rightInset = sender.TitleBar.RightInset;
+            if (rightInset >= 0)
+            {
+                TitleBarInsetSpacer.Width = rightInset;
+            }
         });
     }
 
@@ -614,8 +623,14 @@ public sealed partial class MainWindow : Window
             titleBar.ButtonPressedBackgroundColor = pressed;
             titleBar.ButtonPressedForegroundColor = foreground;
 
-            // Keep content clear of the caption buttons and of the (usually zero) left inset.
-            TitleBarInsetSpacer.Width = titleBar.RightInset;
+            // Keep content clear of the caption buttons and of the (usually zero) left inset. RightInset
+            // can be transiently negative right after a restore, which Width rejects; skip it then.
+            var rightInset = titleBar.RightInset;
+            if (rightInset >= 0)
+            {
+                TitleBarInsetSpacer.Width = rightInset;
+            }
+
             AppTitleBar.Padding = new Thickness(12 + titleBar.LeftInset, 0, 0, 0);
         });
     }
@@ -638,6 +653,14 @@ public sealed partial class MainWindow : Window
     /// </remarks>
     private void UpdateResponsiveSidebar(bool animate)
     {
+        // A minimized window reports its thumbnail size through AppWindow.Size (observed: 237x39), not
+        // the size it will be restored to, and the rail is not on screen anyway. There is no width to
+        // react to, so leave the applied state alone; the restore event reconciles it.
+        if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized })
+        {
+            return;
+        }
+
         var collapsed = IsSidebarCollapsedEffective();
         if (collapsed == _sidebarAppliedCollapsed)
         {
