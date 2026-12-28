@@ -128,6 +128,12 @@ public class ErrorEventArgs : EventArgs
     public Exception Exception { get; set; } = new Exception();
     public string ErrorMessage { get; set; } = string.Empty;
     public DateTime Timestamp { get; set; } = DateTime.Now;
+
+    /// <summary>
+    /// True for line-level driver errors (Overrun / Frame / Parity / RXOver) that lose bytes but
+    /// leave the port open and readable; those must not trigger the auto-reconnect.
+    /// </summary>
+    public bool IsRecoverable { get; set; }
 }
 
 /// <summary>

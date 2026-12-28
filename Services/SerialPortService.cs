@@ -6,6 +6,7 @@ using System.IO.Ports;
 using System.Linq;
 using System.Text;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using SerialPortTool.Core.Enums;
@@ -448,6 +449,17 @@ public class SerialPortService : ISerialPortService, IDisposable, IAsyncDisposab
     {
         ErrorOccurred?.Invoke(this, e);
 
+        // Overrun / Frame / RXOver / RXParity are per-character receive errors: the driver reports
+        // the lost bytes and keeps the port open, and subsequent data still arrives on the same
+        // handle. Reconnecting on them only discards the driver buffer, leaves the port unread for
+        // the whole reconnect delay and logs a misleading "reconnected" event — one dropped byte
+        // turned into seconds of missing log. Reconnect remains for errors that mean the port or
+        // device is gone (read/write exceptions, device removal).
+        if (e.IsRecoverable)
+        {
+            return;
+        }
+
         // Auto reconnect if enabled, with cooldown to prevent reconnect storm
         if (_ports.TryGetValue(e.PortName, out var port) && port.Config.AutoReconnect)
         {
@@ -691,12 +703,40 @@ public class SerialPortService : ISerialPortService, IDisposable, IAsyncDisposab
         // single worker thread per port (the SerialPort internal "DataReceived" thread), and the
         // _isClosing flag gates re-entrance during shutdown — so a non-locked, grow-on-demand
         // buffer is safe and avoids allocating a fresh byte[] on every chunk under high baud
-        // rates. The data that leaves this method via the DataReceived event is always a
-        // freshly-allocated, exact-sized copy so consumers can hold onto it safely.
+        // rates. Every chunk handed to the receive pump is a freshly-allocated, exact-sized copy
+        // so the pump can process it after this thread has reused the scratch buffer.
         private byte[] _readScratch = Array.Empty<byte>();
 
+        // Driver receive buffer size requested when opening the port (SerialPort default is 4096).
+        // Larger gives the read callback time to run without the driver dropping bytes.
+        private const int SerialReadBufferSize = 64 * 1024;
+
+        // Read callback → receive pump hand-off. The SerialPort DataReceived callback used to do the
+        // whole receive job inline (validation, line splitting, per-line LogEntry allocation and
+        // the file-log/UI enqueue in MainViewModel.OnDataReceived). That work sat on the driver's
+        // event thread, so any slow chunk delayed the next Read and the driver's buffer filled up
+        // ("Serial error: Overrun"). The callback now only reads and enqueues; one pump per port
+        // drains the queue in order, so the per-port decoder and validation state are still touched
+        // by a single thread and chunks are still processed in arrival order.
+        //
+        // Bounded so a stalled consumer cannot grow memory without limit; a chunk that arrives while
+        // the queue is full is dropped and counted (the same data loss an overrun would produce, but
+        // visible in the app log instead of silent).
+        //
+        // SingleReader is false because BeginShutdown drains the queue from the close thread.
+        private const int ReceiveQueueCapacity = 1024;
+        private readonly Channel<byte[]> _receiveQueue = Channel.CreateBounded<byte[]>(
+            new BoundedChannelOptions(ReceiveQueueCapacity)
+            {
+                SingleReader = false,
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.Wait
+            });
+        private long _droppedReceiveChunks;
+        private long _lastDropLogTicks;
+
         // Tick count (Environment.TickCount64) until which incoming chunks are dropped after a
-        // PauseProcessing verdict. Written and read by the same read thread only.
+        // PauseProcessing verdict. Written by the receive pump and read by the read thread.
         private long _validationPauseUntilTicks;
 
         public SerialPortConfig Config { get; }
@@ -715,6 +755,10 @@ public class SerialPortService : ISerialPortService, IDisposable, IAsyncDisposab
             _dataValidationService = dataValidationService;
             _parentService = parentService;
             Statistics.PortName = config.PortName;
+
+            // One pump for the lifetime of the PortInstance: reconnects reuse the instance, so the
+            // pump keeps running across close/reopen and Dispose completes its channel.
+            _ = Task.Run(RunReceivePumpAsync);
         }
 
         public Task<bool> OpenAsync()
@@ -730,7 +774,9 @@ public class SerialPortService : ISerialPortService, IDisposable, IAsyncDisposab
                     return false;
                 }
 
-                // Reset closing flag - ensures clean state for reopen after previous close
+                // Drain any leftovers from the previous session while _isClosing is still true, then
+                // reset it — ensures chunks read just before the close cannot surface after reopen.
+                DrainReceiveQueue();
                 _isClosing = false;
 
                 // Fresh cancellation source per session: the previous one was cancelled by the close
@@ -803,7 +849,11 @@ public class SerialPortService : ISerialPortService, IDisposable, IAsyncDisposab
                         Parity = Config.Parity,
                         Handshake = Config.Handshake,
                         ReadTimeout = Config.ReadTimeout,
-                        WriteTimeout = Config.WriteTimeout
+                        WriteTimeout = Config.WriteTimeout,
+                        // The driver-side receive buffer (SetupComm). SerialPort defaults to 4 KB,
+                        // which at high baud rates holds only a few milliseconds of traffic — a GC
+                        // pause or a busy core is enough to overrun it. Must be assigned before Open.
+                        ReadBufferSize = SerialReadBufferSize
                     };
 
                     // Attach event handlers before opening
@@ -918,6 +968,18 @@ public class SerialPortService : ISerialPortService, IDisposable, IAsyncDisposab
         {
             _isClosing = true;
             Interlocked.Exchange(ref _writeCts, null)?.Cancel();
+
+            // Drop chunks still waiting for the pump. During a reconnect the same instance is
+            // reopened ~500 ms later; draining here guarantees nothing read in the old session
+            // surfaces after the new session is connected.
+            DrainReceiveQueue();
+        }
+
+        private void DrainReceiveQueue()
+        {
+            while (_receiveQueue.Reader.TryRead(out _))
+            {
+            }
         }
 
         /// <summary>
@@ -1069,7 +1131,8 @@ public class SerialPortService : ISerialPortService, IDisposable, IAsyncDisposab
                 return false;
             }
 
-            _isClosing = false; // Reset closing flag for reconnection
+            // _isClosing stays true until OpenAsync has drained the old session's receive queue;
+            // OpenAsync itself resets the flag for the reopening.
             return await OpenAsync();
         }
 
@@ -1100,7 +1163,7 @@ public class SerialPortService : ISerialPortService, IDisposable, IAsyncDisposab
             }
         }
 
-        private async void SerialPort_DataReceived(object sender, SerialDataReceivedEventArgs e)
+        private void SerialPort_DataReceived(object sender, SerialDataReceivedEventArgs e)
         {
             // Skip processing if port is being closed
             if (_isClosing)
@@ -1110,9 +1173,11 @@ public class SerialPortService : ISerialPortService, IDisposable, IAsyncDisposab
 
             try
             {
-                if (_serialPort?.IsOpen == true && _serialPort.BytesToRead > 0)
+                // Snapshot: CloseCore can null the field between the null check and the reads.
+                var port = _serialPort;
+                if (port?.IsOpen == true && port.BytesToRead > 0)
                 {
-                    var available = _serialPort.BytesToRead;
+                    var available = port.BytesToRead;
                     if (_readScratch.Length < available)
                     {
                         // Grow with headroom so frequent small bursts stop reallocating.
@@ -1120,7 +1185,11 @@ public class SerialPortService : ISerialPortService, IDisposable, IAsyncDisposab
                         _readScratch = new byte[newSize];
                     }
 
-                    var bytesRead = _serialPort.Read(_readScratch, 0, available);
+                    var bytesRead = port.Read(_readScratch, 0, available);
+                    if (bytesRead <= 0)
+                    {
+                        return;
+                    }
 
                     Statistics.ReceivedBytes += bytesRead;
                     Statistics.ReceivedMessages++;
@@ -1133,28 +1202,14 @@ public class SerialPortService : ISerialPortService, IDisposable, IAsyncDisposab
                         return;
                     }
 
-                    // Hand the consumers an exact-sized copy. They may stash it (the validation
-                    // service path awaits before forwarding, and the UI path queues it for the
-                    // dispatcher), so they must not see the reused scratch buffer.
+                    // Hand the pump an exact-sized copy: it owns the chunk until the consumer
+                    // finishes, while _readScratch is reused by the next Read on this thread.
                     var buffer = new byte[bytesRead];
                     Buffer.BlockCopy(_readScratch, 0, buffer, 0, bytesRead);
 
-                    // 如果有数据验证服务，先验证数据
-                    if (_dataValidationService != null)
+                    if (!_receiveQueue.Writer.TryWrite(buffer))
                     {
-                        // Await so the (now synchronous) validation + forwarding finishes before
-                        // the next chunk is read — this keeps the per-port Decoder/StringBuilder
-                        // touched by a single thread only.
-                        await ProcessDataWithValidationAsync(buffer);
-                    }
-                    else
-                    {
-                        // 传统处理方式
-                        DataReceived?.Invoke(this, new DataReceivedEventArgs
-                        {
-                            PortName = Config.PortName,
-                            Data = buffer
-                        });
+                        ReportDroppedReceiveChunk();
                     }
                 }
             }
@@ -1166,6 +1221,73 @@ public class SerialPortService : ISerialPortService, IDisposable, IAsyncDisposab
                     _logger.LogError(ex, "Error reading data from {PortName}", Config.PortName);
                     RaiseError(ex);
                 }
+            }
+        }
+
+        private void ReportDroppedReceiveChunk()
+        {
+            Interlocked.Increment(ref _droppedReceiveChunks);
+            var now = Environment.TickCount64;
+            var last = Volatile.Read(ref _lastDropLogTicks);
+            if (now - last >= 5000 && Interlocked.CompareExchange(ref _lastDropLogTicks, now, last) == last)
+            {
+                _logger.LogWarning(
+                    "Receive queue full on {PortName} (capacity {Capacity} chunks); {Dropped} chunk(s) dropped so far",
+                    Config.PortName, ReceiveQueueCapacity, Interlocked.Read(ref _droppedReceiveChunks));
+            }
+        }
+
+        /// <summary>
+        /// Single consumer for one port's received chunks: validation and the DataReceived
+        /// subscribers run here, in arrival order, off the serial driver's event thread.
+        /// </summary>
+        private async Task RunReceivePumpAsync()
+        {
+            try
+            {
+                var reader = _receiveQueue.Reader;
+                while (await reader.WaitToReadAsync().ConfigureAwait(false))
+                {
+                    while (reader.TryRead(out var buffer))
+                    {
+                        // Chunks queued by a session that has since been closed are dropped; a
+                        // reconnect clears _isClosing before its reopen.
+                        if (_isClosing)
+                        {
+                            continue;
+                        }
+
+                        try
+                        {
+                            // 如果有数据验证服务，先验证数据
+                            if (_dataValidationService != null)
+                            {
+                                // Awaited inline on this pump so validation + forwarding finishes
+                                // before the next chunk is processed — this keeps the per-port
+                                // Decoder/StringBuilder touched by a single thread only.
+                                await ProcessDataWithValidationAsync(buffer).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                // 传统处理方式
+                                DataReceived?.Invoke(this, new DataReceivedEventArgs
+                                {
+                                    PortName = Config.PortName,
+                                    Data = buffer
+                                });
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            // A consumer fault must not kill the pump for the rest of the session.
+                            _logger.LogError(ex, "Error processing received data for {PortName}", Config.PortName);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Receive pump for {PortName} stopped", Config.PortName);
             }
         }
 
@@ -1254,18 +1376,21 @@ public class SerialPortService : ISerialPortService, IDisposable, IAsyncDisposab
 
         private void SerialPort_ErrorReceived(object sender, SerialErrorReceivedEventArgs e)
         {
-            _logger.LogWarning("Serial error on {PortName}: {ErrorType}", Config.PortName, e.EventType);
+            var recoverable = SerialErrorPolicy.IsRecoverable(e.EventType);
+            _logger.LogWarning("Serial error on {PortName}: {ErrorType} (recoverable: {Recoverable})",
+                Config.PortName, e.EventType, recoverable);
             Statistics.ErrorCount++;
-            RaiseError(new Exception($"Serial error: {e.EventType}"));
+            RaiseError(new Exception($"Serial error: {e.EventType}"), recoverable);
         }
 
-        private void RaiseError(Exception exception)
+        private void RaiseError(Exception exception, bool isRecoverable = false)
         {
             ErrorOccurred?.Invoke(this, new ErrorEventArgs
             {
                 PortName = Config.PortName,
                 Exception = exception,
-                ErrorMessage = exception.Message
+                ErrorMessage = exception.Message,
+                IsRecoverable = isRecoverable
             });
         }
 
@@ -1273,6 +1398,12 @@ public class SerialPortService : ISerialPortService, IDisposable, IAsyncDisposab
         {
             try
             {
+                // Stop the receive session first: mark closing (so the pump drops anything still
+                // queued) and complete the channel so the pump's WaitToReadAsync finishes instead of
+                // waiting forever on a disposed instance.
+                BeginShutdown();
+                _receiveQueue.Writer.TryComplete();
+
                 // Dispose is the last stop for this instance, so it also shuts the door: an
                 // OpenAsync still in flight must not publish a handle onto a disposed instance —
                 // that handle would be an open port nothing can reach. The flag is set and the

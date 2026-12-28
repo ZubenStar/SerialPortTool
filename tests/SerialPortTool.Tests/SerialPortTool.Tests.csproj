@@ -18,10 +18,11 @@
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
     <PackageReference Include="xunit" Version="2.9.2" />
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
-    <!-- The two dependencies the linked sources actually use. Pinned to the app's own versions so the
+    <!-- The dependencies the linked sources actually use. Pinned to the app's own versions so the
          linked code compiles against the same assemblies it ships with. -->
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.2.2" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="9.0.0" />
+    <PackageReference Include="System.IO.Ports" Version="9.0.0" />
   </ItemGroup>
 
   <ItemGroup>
@@ -55,6 +56,9 @@
     <Compile Include="..\..\Helpers\SendLineEndings.cs" Link="Linked\SendLineEndings.cs" />
     <Compile Include="..\..\Helpers\SendHistory.cs" Link="Linked\SendHistory.cs" />
     <Compile Include="..\..\Helpers\SerialEncodings.cs" Link="Linked\SerialEncodings.cs" />
+    <!-- Which driver errors mean "lost bytes on a live port" (record only) versus "the port is gone"
+         (auto-reconnect). Pure enum mapping, no SerialPort instance or Windows API involved. -->
+    <Compile Include="..\..\Helpers\SerialErrorPolicy.cs" Link="Linked\SerialErrorPolicy.cs" />
     <Compile Include="..\..\Helpers\PaletteSearchMatcher.cs" Link="Linked\PaletteSearchMatcher.cs" />
     <!-- Connection-event rows. LogEntryText is pure text + the aggregation window; LogEntry is linked
          because it now carries the three-way Kind these lines are built from. -->
